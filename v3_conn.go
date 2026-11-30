@@ -96,7 +96,10 @@ func (c *verifiedConn) Read(b []byte) (n int, err error) {
 }
 
 func (c *verifiedConn) Write(p []byte) (n int, err error) {
-	err = c.WriteVectorised([]*buf.Buffer{buf.As(p)})
+	if len(p) == 0 {
+		return 0, nil
+	}
+	err = c.writeBytes(p)
 	if err == nil {
 		n = len(p)
 	}
@@ -104,35 +107,77 @@ func (c *verifiedConn) Write(p []byte) (n int, err error) {
 }
 
 func (c *verifiedConn) WriteBuffer(buffer *buf.Buffer) error {
-	if buffer.Len() > tlsMaxPlaintextSize {
-		return c.WriteVectorised([]*buf.Buffer{buffer})
+	if buffer.IsEmpty() {
+		buffer.Release()
+		return nil
 	}
+	if buffer.Len() <= tlsMaxPlaintextSize {
+		c.access.Lock()
+		defer c.access.Unlock()
+		payload := buffer.Bytes()
+		c.putHeaderLocked(buffer.ExtendHeader(tlsHmacHeaderSize), payload)
+		return c.writer.WriteBuffer(buffer)
+	}
+	defer buffer.Release()
+	return c.writeBytes(buffer.Bytes())
+}
+
+func (c *verifiedConn) writeBytes(p []byte) error {
+	frontHeadroom := N.CalculateFrontHeadroom(c.Conn)
+	rearHeadroom := N.CalculateRearHeadroom(c.Conn)
 	c.access.Lock()
 	defer c.access.Unlock()
-	payload := buffer.Bytes()
-	c.putHeaderLocked(buffer.ExtendHeader(tlsHmacHeaderSize), len(payload), [][]byte{payload})
-	return c.writer.WriteBuffer(buffer)
+	records := appendRecords(nil, p, tlsHmacHeaderSize, frontHeadroom, rearHeadroom, c.putHeaderLocked)
+	if len(records) == 1 {
+		return c.writer.WriteBuffer(records[0])
+	}
+	return c.vectorisedWriter.WriteVectorised(records)
 }
 
 func (c *verifiedConn) WriteVectorised(buffers []*buf.Buffer) error {
-	defer buf.ReleaseMulti(buffers)
+	var (
+		records        = make([]*buf.Buffer, 0, len(buffers))
+		oversized      []*buf.Buffer
+		headroomLoaded bool
+		frontHeadroom  int
+		rearHeadroom   int
+	)
+	defer func() {
+		buf.ReleaseMulti(oversized)
+	}()
 	c.access.Lock()
 	defer c.access.Unlock()
-	records := splitRecords(buffers, tlsHmacHeaderSize, c.putHeaderLocked)
+	for _, buffer := range buffers {
+		if buffer.IsEmpty() {
+			buffer.Release()
+			continue
+		}
+		if buffer.Len() <= tlsMaxPlaintextSize {
+			payload := buffer.Bytes()
+			c.putHeaderLocked(buffer.ExtendHeader(tlsHmacHeaderSize), payload)
+			records = append(records, buffer)
+			continue
+		}
+		if !headroomLoaded {
+			frontHeadroom = N.CalculateFrontHeadroom(c.Conn)
+			rearHeadroom = N.CalculateRearHeadroom(c.Conn)
+			headroomLoaded = true
+		}
+		records = appendRecords(records, buffer.Bytes(), tlsHmacHeaderSize, frontHeadroom, rearHeadroom, c.putHeaderLocked)
+		oversized = append(oversized, buffer)
+	}
 	if len(records) == 0 {
 		return nil
 	}
-	return common.Error(bufio.WriteVectorised(c.vectorisedWriter, records))
+	return c.vectorisedWriter.WriteVectorised(records)
 }
 
-func (c *verifiedConn) putHeaderLocked(header []byte, payloadLen int, payload [][]byte) {
+func (c *verifiedConn) putHeaderLocked(header []byte, payload []byte) {
 	header[0] = applicationData
 	header[1] = 3
 	header[2] = 3
-	binary.BigEndian.PutUint16(header[3:tlsHeaderSize], uint16(hmacSize+payloadLen))
-	for _, segment := range payload {
-		c.hmacAdd.Write(segment)
-	}
+	binary.BigEndian.PutUint16(header[3:tlsHeaderSize], uint16(hmacSize+len(payload)))
+	c.hmacAdd.Write(payload)
 	hmacHash := c.hmacAdd.Sum(nil)[:hmacSize]
 	c.hmacAdd.Write(hmacHash)
 	copy(header[tlsHeaderSize:], hmacHash)
@@ -166,39 +211,43 @@ func verifyApplicationData(frame []byte, hmac hash.Hash, update bool) bool {
 	return bytes.Equal(frame[tlsHeaderSize:tlsHeaderSize+hmacSize], hmacHash)
 }
 
-func splitRecords(buffers []*buf.Buffer, headerSize int, putHeader func(header []byte, payloadLen int, payload [][]byte)) [][]byte {
-	totalLen := buf.LenMulti(buffers)
-	if totalLen == 0 {
-		return nil
-	}
-	headers := make([]byte, (totalLen+tlsMaxPlaintextSize-1)/tlsMaxPlaintextSize*headerSize)
-	var (
-		records     [][]byte
-		recordIndex int
-		recordLen   int
-	)
-	for _, buffer := range buffers {
-		for data := buffer.Bytes(); len(data) > 0; {
-			if recordLen == 0 {
-				recordIndex = len(records)
-				records = append(records, headers[:headerSize])
-				headers = headers[headerSize:]
-			}
-			segment := data
-			if len(segment) > tlsMaxPlaintextSize-recordLen {
-				segment = segment[:tlsMaxPlaintextSize-recordLen]
-			}
-			data = data[len(segment):]
-			records = append(records, segment)
-			recordLen += len(segment)
-			if recordLen == tlsMaxPlaintextSize {
-				putHeader(records[recordIndex], recordLen, records[recordIndex+1:])
-				recordLen = 0
-			}
+func appendRecords(
+	records []*buf.Buffer,
+	data []byte,
+	headerSize int,
+	frontHeadroom int,
+	rearHeadroom int,
+	putHeader func(header []byte, payload []byte),
+) []*buf.Buffer {
+	recordCount := (len(data) + tlsMaxPlaintextSize - 1) / tlsMaxPlaintextSize
+	if frontHeadroom == 0 && rearHeadroom == 0 {
+		if records == nil {
+			records = make([]*buf.Buffer, 0, recordCount*2)
 		}
+		headers := make([]byte, recordCount*headerSize)
+		for len(data) > 0 {
+			recordLen := min(len(data), tlsMaxPlaintextSize)
+			payload := data[:recordLen]
+			header := headers[:headerSize]
+			headers = headers[headerSize:]
+			putHeader(header, payload)
+			records = append(records, buf.As(header), buf.As(payload))
+			data = data[recordLen:]
+		}
+		return records
 	}
-	if recordLen > 0 {
-		putHeader(records[recordIndex], recordLen, records[recordIndex+1:])
+	if records == nil {
+		records = make([]*buf.Buffer, 0, recordCount)
+	}
+	for len(data) > 0 {
+		recordLen := min(len(data), tlsMaxPlaintextSize)
+		record := buf.NewSize(frontHeadroom + headerSize + recordLen + rearHeadroom)
+		record.Resize(frontHeadroom+headerSize, 0)
+		common.Must1(record.Write(data[:recordLen]))
+		payload := record.Bytes()
+		putHeader(record.ExtendHeader(headerSize), payload)
+		records = append(records, record)
+		data = data[recordLen:]
 	}
 	return records
 }
