@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
+	N "github.com/sagernet/sing/common/network"
 
 	"golang.org/x/crypto/cryptobyte"
 )
@@ -141,28 +142,44 @@ func copyByFrameUntilHMACMatches(conn net.Conn, handshakeConn net.Conn, hmacVeri
 	}
 }
 
-func copyByFrameWithModification(conn net.Conn, handshakeConn net.Conn, password string, serverRandom []byte, hmacWrite hash.Hash) error {
+func copyByFrameWithModification(handshakeConn net.Conn, conn net.Conn, password string, serverRandom []byte, hmacWrite hash.Hash) error {
 	writeKey := kdf(password, serverRandom)
-	writer := bufio.NewVectorisedWriter(handshakeConn)
+	writer := bufio.NewExtendedWriter(conn)
+	frontHeadroom := N.CalculateFrontHeadroom(conn)
+	rearHeadroom := N.CalculateRearHeadroom(conn)
+	var tlsHeader [tlsHeaderSize]byte
 	for {
-		frameBuffer, err := extractFrame(conn)
+		_, err := io.ReadFull(handshakeConn, tlsHeader[:])
 		if err != nil {
 			return E.Cause(err, "read server record")
 		}
-		frame := frameBuffer.Bytes()
-		if frame[0] == applicationData {
-			xorSlice(frame[tlsHeaderSize:], writeKey)
-			hmacWrite.Write(frame[tlsHeaderSize:])
-			binary.BigEndian.PutUint16(frame[3:], uint16(len(frame)-tlsHeaderSize+hmacSize))
-			hmacHash := hmacWrite.Sum(nil)[:4]
-			_, err = bufio.WriteVectorised(writer, [][]byte{frame[:tlsHeaderSize], hmacHash, frame[tlsHeaderSize:]})
-			frameBuffer.Release()
+		length := int(binary.BigEndian.Uint16(tlsHeader[3:]))
+		headerSize := tlsHeaderSize
+		if tlsHeader[0] == applicationData {
+			headerSize = tlsHmacHeaderSize
+		}
+		record := buf.NewSize(frontHeadroom + headerSize + length + rearHeadroom)
+		record.Resize(frontHeadroom+headerSize, 0)
+		_, err = record.ReadFullFrom(handshakeConn, length)
+		if err != nil {
+			record.Release()
+			return E.Cause(err, "read server record")
+		}
+		if tlsHeader[0] == applicationData {
+			payload := record.Bytes()
+			xorSlice(payload, writeKey)
+			hmacWrite.Write(payload)
+			header := record.ExtendHeader(tlsHmacHeaderSize)
+			copy(header, tlsHeader[:3])
+			binary.BigEndian.PutUint16(header[3:tlsHeaderSize], uint16(length+hmacSize))
+			copy(header[tlsHeaderSize:], hmacWrite.Sum(nil)[:hmacSize])
+			err = writer.WriteBuffer(record)
 			if err != nil {
 				return E.Cause(err, "write modified server frame")
 			}
 		} else {
-			_, err = handshakeConn.Write(frame)
-			frameBuffer.Release()
+			copy(record.ExtendHeader(tlsHeaderSize), tlsHeader[:])
+			err = writer.WriteBuffer(record)
 			if err != nil {
 				return E.Cause(err, "write server frame")
 			}
