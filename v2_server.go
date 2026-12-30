@@ -9,7 +9,10 @@ import (
 	"os"
 
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/logger"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/task"
 )
 
 func copyUntilHandshakeFinishedV2(ctx context.Context, logger logger.ContextLogger, dst net.Conn, src io.Reader, hash *hashWriteConn, fallbackAfter int) (*buf.Buffer, error) {
@@ -55,4 +58,35 @@ func copyUntilHandshakeFinishedV2(ctx context.Context, logger logger.ContextLogg
 			return nil, os.ErrPermission
 		}
 	}
+}
+
+func relayFallbackV2(ctx context.Context, conn net.Conn, handshakeConn net.Conn, downloadDone <-chan error) error {
+	closeWrite := func(conn net.Conn) error {
+		writer, _ := N.UnwrapCountWriter(conn, nil)
+		if writeCloser, ok := N.UnwrapWriter(writer).(N.WriteCloser); ok {
+			return writeCloser.CloseWrite()
+		}
+		return conn.Close()
+	}
+	var group task.Group
+	group.Append("upload", func(ctx context.Context) error {
+		_, err := bufio.Copy(handshakeConn, conn)
+		if err != nil {
+			return err
+		}
+		return closeWrite(handshakeConn)
+	})
+	group.Append("download", func(ctx context.Context) error {
+		err := <-downloadDone
+		if err != nil {
+			return err
+		}
+		return closeWrite(conn)
+	})
+	group.FastFail()
+	group.Cleanup(func() {
+		conn.Close()
+		handshakeConn.Close()
+	})
+	return group.Run(ctx)
 }

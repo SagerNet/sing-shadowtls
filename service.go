@@ -97,6 +97,7 @@ func NewService(config ServiceConfig) (*Service, error) {
 }
 
 func (s *Service) NewConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) error {
+	var fallbackErr error
 	switch s.version {
 	default:
 		fallthrough
@@ -142,10 +143,14 @@ func (s *Service) NewConnection(ctx context.Context, conn net.Conn, source M.Soc
 		}
 		handshakeConn, err := handshakeConfig.Dialer.DialContext(ctx, N.NetworkTCP, handshakeConfig.Server)
 		if err != nil {
+			clientHelloFrame.Release()
 			return E.Cause(err, "server handshake")
 		}
 		hashConn := newHashWriteConn(conn, s.password)
-		go bufio.Copy(hashConn, handshakeConn)
+		downloadDone := make(chan error, 1)
+		go func() {
+			downloadDone <- common.Error(bufio.Copy(hashConn, handshakeConn))
+		}()
 		var request *buf.Buffer
 		request, err = copyUntilHandshakeFinishedV2(ctx, s.logger, handshakeConn, bufio.NewCachedConn(conn, clientHelloFrame), hashConn, 2)
 		switch err {
@@ -157,8 +162,9 @@ func (s *Service) NewConnection(ctx context.Context, conn net.Conn, source M.Soc
 		case os.ErrPermission:
 			s.logger.WarnContext(ctx, "fallback connection")
 			hashConn.Fallback()
-			return common.Error(bufio.Copy(handshakeConn, conn))
+			fallbackErr = relayFallbackV2(ctx, conn, handshakeConn, downloadDone)
 		default:
+			handshakeConn.Close()
 			return err
 		}
 	case 3:
@@ -199,7 +205,8 @@ func (s *Service) NewConnection(ctx context.Context, conn net.Conn, source M.Soc
 			if err != nil {
 				return E.Cause(err, "server handshake")
 			}
-			return bufio.CopyConn(ctx, bufio.NewCachedConn(conn, clientHelloFrame), handshakeConn)
+			fallbackErr = bufio.CopyConn(ctx, bufio.NewCachedConn(conn, clientHelloFrame), handshakeConn)
+			break
 		}
 		if user.Name != "" {
 			ctx = auth.ContextWithUser(ctx, user.Name)
@@ -214,18 +221,21 @@ func (s *Service) NewConnection(ctx context.Context, conn net.Conn, source M.Soc
 		_, err = handshakeConn.Write(clientHelloFrame.Bytes())
 		clientHelloFrame.Release()
 		if err != nil {
+			handshakeConn.Close()
 			return E.Cause(err, "write client handshake")
 		}
 
 		var serverHelloFrame *buf.Buffer
 		serverHelloFrame, err = extractFrame(handshakeConn)
 		if err != nil {
+			handshakeConn.Close()
 			return E.Cause(err, "read server handshake")
 		}
 
 		_, err = conn.Write(serverHelloFrame.Bytes())
 		if err != nil {
 			serverHelloFrame.Release()
+			handshakeConn.Close()
 			return E.Cause(err, "write server handshake")
 		}
 
@@ -234,12 +244,14 @@ func (s *Service) NewConnection(ctx context.Context, conn net.Conn, source M.Soc
 
 		if serverRandom == nil {
 			s.logger.WarnContext(ctx, "server random extract failed, will copy bidirectional")
-			return bufio.CopyConn(ctx, conn, handshakeConn)
+			fallbackErr = bufio.CopyConn(ctx, conn, handshakeConn)
+			break
 		}
 
 		if s.strictMode && !supportTLS13 {
 			s.logger.WarnContext(ctx, "TLS 1.3 is not supported, will copy bidirectional")
-			return bufio.CopyConn(ctx, conn, handshakeConn)
+			fallbackErr = bufio.CopyConn(ctx, conn, handshakeConn)
+			break
 		}
 
 		if debug.Enabled {
@@ -292,4 +304,8 @@ func (s *Service) NewConnection(ctx context.Context, conn net.Conn, source M.Soc
 		s.handler.NewConnectionEx(ctx, bufio.NewCachedConn(newVerifiedConn(conn, hmacAdd, hmacVerify, nil), clientFirstFrame), source, destination, onClose)
 		return nil
 	}
+	if onClose != nil {
+		onClose(fallbackErr)
+	}
+	return nil
 }
